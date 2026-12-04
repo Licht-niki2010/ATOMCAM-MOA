@@ -6,7 +6,7 @@
 # ※ 切り出し動画の書き出しは OpenCV (cv2.VideoWriter / mp4v) を使用するため、
 #    外部 ffmpeg.exe は必須ではありません。
 
-PySide6>=6.7.0,<7.0.0
+PySide6>=6.12.0,<7.0.0
 opencv-python>=4.9.0,<5.0.0
 numpy>=1.26.0,<3.0.0
 pyinstaller>=6.6.0,<7.0.0
