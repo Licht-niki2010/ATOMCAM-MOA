@@ -105,14 +105,15 @@ def brightest(img_list: list[np.ndarray | cv2.UMat]) -> np.ndarray | cv2.UMat:
     return output
 
 
-def diff(
+def diff_legacy(
     img_list: list[np.ndarray | cv2.UMat],
     mask: np.ndarray | cv2.UMat | None,
 ) -> list[np.ndarray | cv2.UMat]:
-    """画像リストから差分画像のリストを作成する（元の atomcam.py の実装をそのまま維持）。
+    """【旧実装・比較検証専用】元の atomcam.py の差分処理（バッチA以前の挙動）。
 
-    黒地に白 (255) で塗られた mask 領域は bitwise_or によって両画像とも 255 となり、
-    subtract 後に 0（黒）となることで検出対象から除外される。
+    チャンク末尾の遷移を落とし (zip(img_list[:-2], img_list[1:]))、
+    減算方向は「消滅側」(前フレーム - 次フレーム) だった。
+    本番の検出では使用せず、検出件数の変化を比較するテスト・検証スクリプト用に残している。
     """
     diff_list: list[np.ndarray | cv2.UMat] = []
     for img1, img2 in zip(img_list[:-2], img_list[1:]):
@@ -121,6 +122,32 @@ def diff(
             img2 = cv2.bitwise_or(img2, mask)
         diff_list.append(cv2.subtract(img1, img2))
     return diff_list
+
+
+def diff(
+    img_list: list[np.ndarray | cv2.UMat],
+    mask: np.ndarray | cv2.UMat | None,
+    prev_frame: np.ndarray | cv2.UMat | None = None,
+) -> list[np.ndarray | cv2.UMat]:
+    """画像リストから、隣接フレーム全遷移の差分画像リストを作成する。
+
+    - prev_frame を渡すと「前チャンクの最終フレーム」を先頭へ連結して差分を取るため、
+      チャンク境界の遷移 (前チャンク最終 → 今チャンク先頭) も欠落しない。
+      prev_frame が None の場合 (ファイル先頭のチャンク) は img_list 内の遷移のみ。
+    - 結果は len(frames) - 1 枚（frames = [prev_frame] + img_list）。diff_list[k] は
+      frames[k] → frames[k+1] の遷移。
+    - 減算方向は出現基準: cv2.subtract(現フレーム, 前フレーム)。
+      新しく明るくなった画素（流星の現在位置）だけが残り、消えた側は 0 になる。
+
+    黒地に白 (255) で塗られた mask 領域は bitwise_or によって両フレームとも 255 となり、
+    subtract 後に 0（黒）となることで検出対象から除外される。
+    """
+    frames = list(img_list) if prev_frame is None else [prev_frame, *img_list]
+    if len(frames) < 2:
+        return []
+    if mask is not None:
+        frames = [cv2.bitwise_or(f, mask) for f in frames]
+    return [cv2.subtract(curr, prev) for prev, curr in zip(frames[:-1], frames[1:])]
 
 
 def detect(
@@ -282,8 +309,15 @@ def _measure_track_and_timing(
     fps: float,
     frame_width: int,
     frame_height: int,
+    diff_frame_offset: int = 0,
 ) -> _TrackMeasurement:
-    """検出確定チャンクの線分統合・差分フレーム追跡により端点と出現/消滅フレームを求める。"""
+    """検出確定チャンクの線分統合・差分フレーム追跡により端点と出現/消滅フレームを求める。
+
+    diff_frame_offset: diff_list[0] の「現フレーム」(出現基準の差分で光点が現れる側) の
+    グローバルフレーム番号 = chunk_start_frame + diff_frame_offset。
+    前チャンク最終フレームを持ち越した場合は 0、ファイル先頭チャンクのように持ち越しが
+    無い場合は 1（diff_list[0] が frames[0]→frames[1] の遷移のため）。
+    """
     merged = _merge_collinear_segments(lines)
     if merged is None:
         return _TrackMeasurement()
@@ -365,10 +399,12 @@ def _measure_track_and_timing(
 
     k_first = active_samples[0][0]
     k_last = active_samples[-1][0]
-    # diff_list[k] は img_list[k] と img_list[k+1] の差分のため、
-    # 出現は先頭側 k_first、消滅は後端側 k_last + 1 とする
-    appear_frame = chunk_start_frame + k_first
-    disappear_frame = chunk_start_frame + k_last + 1
+    # 出現基準の差分 diff_list[k] は「現フレームで新たに明るくなった画素」を示す。
+    # 現フレーム番号 = chunk_start_frame + diff_frame_offset + k。
+    # 出現は k_first の現フレーム、消滅は最後の活性フレームの次 (k_last + 1) とする
+    first_cur_frame = chunk_start_frame + diff_frame_offset
+    appear_frame = first_cur_frame + k_first
+    disappear_frame = first_cur_frame + k_last + 1
     duration_sec = round((disappear_frame - appear_frame) / fps, 3) if fps > 0 else None
 
     if len(active_samples) < 2 or k_last <= k_first:
@@ -733,6 +769,8 @@ class DetectMeteor:
         read_frames = 0
         chunk_count = 0
         unknown_seq_counter = [0]
+        # 前チャンクの最終フレーム（チャンク境界の遷移を差分に含めるための持ち越し）
+        prev_tail: np.ndarray | cv2.UMat | None = None
 
         self._report_progress(0)
 
@@ -760,9 +798,14 @@ class DetectMeteor:
 
                 self._report_progress(read_frames)
 
-                # 元の実装同様、差分間で比較明合成を取るため最低3フレーム必要
-                if len(img_list) > 2:
-                    diff_list = diff(img_list, self.mask)
+                # 持ち越しフレームがあれば len(img_list) 枚で len(img_list) 本の遷移、
+                # 無ければ len(img_list) - 1 本。遷移が 1 本以上あれば差分検出を行う
+                carried_tail = prev_tail
+                if img_list:
+                    prev_tail = img_list[-1]
+                if img_list:
+                    diff_list = diff(img_list, self.mask, carried_tail)
+                    diff_frame_offset = 0 if carried_tail is not None else 1
                     if diff_list:
                         diff_img = brightest(diff_list)
                         detected = detect(diff_img, self.min_length)
@@ -796,6 +839,7 @@ class DetectMeteor:
                                     fps=self.FPS,
                                     frame_width=self.WIDTH,
                                     frame_height=self.HEIGHT,
+                                    diff_frame_offset=diff_frame_offset,
                                 )
                             except Exception as exc:
                                 self._log(f"警告: 光跡・フレーム計測に失敗しました（検出記録は保持）: {exc}")
