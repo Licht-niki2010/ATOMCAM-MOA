@@ -571,6 +571,36 @@ def build_auto_mask(width: int, height: int) -> np.ndarray:
     return mask
 
 
+def binarize_mask(mask_img: np.ndarray) -> np.ndarray:
+    """マスク画像を {0, 255} の 3ch 画像へ二値化する。
+
+    JPG 保存などで中間調 (1〜254) が混じったマスクでも、bitwise_or / subtract による
+    除外が「完全に 255 の領域のみ」になるよう、グレースケール化して 127 を閾値に分ける。
+    """
+    if mask_img.ndim == 3:
+        gray = cv2.cvtColor(mask_img, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = mask_img
+    _, binary = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
+    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+
+
+def unique_output_stem(output_dir: Path, stem: str) -> str:
+    """出力先に同名の JPG / movie-*.mp4 が既にある場合、連番サフィックス (_2, _3, …) を付ける。
+
+    既存ファイルが無ければ stem をそのまま返すため、初回出力の命名は従来と同一。
+    """
+    def _taken(name: str) -> bool:
+        return (output_dir / f"{name}.jpg").exists() or (output_dir / f"movie-{name}.mp4").exists()
+
+    if not _taken(stem):
+        return stem
+    n = 2
+    while _taken(f"{stem}_{n}"):
+        n += 1
+    return f"{stem}_{n}"
+
+
 class DetectMeteor:
     """ATOM Cam MP4 動画ファイルおよび単体 MP4 からの流星検出クラス。"""
 
@@ -715,7 +745,7 @@ class DetectMeteor:
                         (self.WIDTH, self.HEIGHT),
                         interpolation=cv2.INTER_NEAREST,
                     )
-                return loaded
+                return binarize_mask(loaded)
             except Exception as exc:
                 self._log(
                     f"警告: マスク画像の読み込みに失敗したため自動マスクへフォールバックします "
@@ -741,7 +771,7 @@ class DetectMeteor:
                 f"{elapsed_sec:02d}"
             )
             obs_time_str = detected_dt.strftime("%Y/%m/%d %H:%M:%S")
-            return detected_dt, obs_time_str, stem
+            return detected_dt, obs_time_str, unique_output_stem(output_dir, stem)
 
         if self._datetime_mode == "single_rollover" and self.base_datetime is not None:
             # 単体 MP4 モード:
@@ -749,7 +779,7 @@ class DetectMeteor:
             detected_dt = self.base_datetime + timedelta(seconds=elapsed_sec)
             stem = detected_dt.strftime("%Y%m%d%H%M%S")
             obs_time_str = detected_dt.strftime("%Y/%m/%d %H:%M:%S")
-            return detected_dt, obs_time_str, stem
+            return detected_dt, obs_time_str, unique_output_stem(output_dir, stem)
 
         # 日時不明モード:
         # 現在時刻は使用せず、出力先フォルダ内の既存ファイルと衝突しない連番を使用する。
