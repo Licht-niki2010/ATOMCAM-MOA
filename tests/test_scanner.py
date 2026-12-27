@@ -121,3 +121,27 @@ def test_folder_with_plain_mp4s_warns(tmp_path):
     result, msg = scan_input_path(tmp_path / "x")
     assert result.source_kind == SourceKind.SINGLE_MP4
     assert TIME_ESTIMATED_WARNING in msg
+
+
+def test_relative_hh_folder_and_mp4_recover_datetime(tmp_path, monkeypatch):
+    date_dir = tmp_path / "record" / "20240812"
+    _touch(date_dir / "03" / "07.mp4")
+
+    monkeypatch.chdir(date_dir)
+    result, msg = scan_input_path(Path("03"))
+    assert msg is None
+    assert result.source_kind == SourceKind.ATOMCAM
+    assert _all_items(result)[0].base_datetime == datetime(2024, 8, 12, 3, 7)
+
+    monkeypatch.chdir(date_dir / "03")
+    result_dot, msg_dot = scan_input_path(Path("."))
+    assert msg_dot is None
+    assert result_dot.source_kind == SourceKind.ATOMCAM
+    assert _all_items(result_dot)[0].base_datetime == datetime(2024, 8, 12, 3, 7)
+
+    result_file, msg_file = scan_input_path(Path("07.mp4"))
+    assert msg_file is None
+    item = result_file.single_items[0]
+    assert item.source_kind == SourceKind.ATOMCAM
+    assert item.base_datetime == datetime(2024, 8, 12, 3, 7)
+

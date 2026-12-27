@@ -81,7 +81,7 @@ def parse_atom_datetime_from_path(file_path: Path) -> tuple[str, str, str, datet
 
     ファイルの実在は問わず、パス文字列のみで判定する。復元できなければ None。
     """
-    path = Path(file_path)
+    path = Path(file_path).absolute()
     if path.suffix.lower() != ".mp4":
         return None
     minute_str = path.stem
@@ -112,7 +112,7 @@ def infer_capture_datetime(file_path: Path) -> tuple[datetime, str] | None:
         2. ファイル名中の YYYYMMDDHHMMSS（区切り _ / - 可）
     ファイルの更新時刻は撮影時刻と無関係になりやすいため、較正用途では使用しない。
     """
-    path = Path(file_path)
+    path = Path(file_path).absolute()
     minute_str, hour_str, date_str = path.stem, path.parent.name, path.parent.parent.name
     if _RE_MIN_MP4.match(minute_str) and _RE_HOUR_DIR.match(hour_str) and _RE_DATE_DIR.match(date_str):
         try:
@@ -308,15 +308,16 @@ def scan_input_path(target_path: str | Path) -> tuple[ScanResult, str | None]:
     if path.is_dir():
         date_groups: list[AtomCamDateGroup] = []
 
+        abs_path = path.absolute()
         # 2a. 渡されたフォルダ自体が日付フォルダ (YYYYMMDD) の場合、その1日分として扱う
-        if _is_valid_date_dir(path):
-            group = _scan_single_date_dir(path)
+        if _is_valid_date_dir(abs_path):
+            group = _scan_single_date_dir(abs_path)
             if group is not None:
                 date_groups.append(group)
-        elif _is_valid_hour_dir(path) and _is_valid_date_dir(path.parent):
+        elif _is_valid_hour_dir(abs_path) and _is_valid_date_dir(abs_path.parent):
             # 2a'. HH 時刻フォルダ単体が選ばれた場合、親の日付フォルダ名と合わせて
             #      その時刻分だけを ATOM Cam 階層として扱う
-            group = _scan_single_date_dir(path.parent, only_hour=path.name)
+            group = _scan_single_date_dir(abs_path.parent, only_hour=abs_path.name)
             if group is not None:
                 date_groups.append(group)
         else:
