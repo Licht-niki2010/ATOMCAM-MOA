@@ -128,8 +128,13 @@ class ResultsPanel(QGroupBox):
         self._btn_export_csv = QPushButton("CSV書き出し", self)
         self._btn_export_csv.setEnabled(False)
 
+        self._btn_clear = QPushButton("結果をクリア", self)
+        self._btn_clear.setToolTip("表示中の検出結果を消去します（出力済みの JPG / MP4 ファイルは削除されません）")
+        self._btn_clear.setEnabled(False)
+
         top_row.addWidget(self._count_label, 0)
         top_row.addWidget(self._hint_label, 1)
+        top_row.addWidget(self._btn_clear, 0)
         top_row.addWidget(self._btn_export_csv, 0)
         layout.addLayout(top_row)
 
@@ -167,11 +172,20 @@ class ResultsPanel(QGroupBox):
     def _connect_signals(self) -> None:
         self._list_widget.itemDoubleClicked.connect(self._on_item_double_clicked)
         self._btn_export_csv.clicked.connect(self._on_export_csv_clicked)
+        self._btn_clear.clicked.connect(self._on_clear_clicked)
+
+    def _on_clear_clicked(self) -> None:
+        count = len(self._records)
+        self.clear_results()
+        self.status_message.emit(
+            f"検出結果 {count} 件を画面からクリアしました（出力済みファイルは削除していません）"
+        )
 
     def _sync_view_state(self) -> None:
         count = len(self._records)
         self._count_label.setText(f"検出: {count} 件")
         self._btn_export_csv.setEnabled(count > 0)
+        self._btn_clear.setEnabled(count > 0)
         self._stack.setCurrentIndex(1 if count > 0 else 0)
 
     def _on_item_double_clicked(self, item: QListWidgetItem) -> None:
