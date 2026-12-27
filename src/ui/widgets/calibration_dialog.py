@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QDateTime, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QDate, QDateTime, QPointF, QRectF, QTime, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QImage, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -41,8 +41,10 @@ from astro.astro_coords import (
     CalibrationModel,
     ObserverSite,
     StarCorrespondence,
+    stars_below_horizon,
     to_utc,
 )
+from core.scanner import infer_capture_datetime
 from services.calibration_store import (
     CalibrationSummary,
     delete_calibration,
@@ -241,6 +243,10 @@ class _StarImageCanvas(QWidget):
             painter.drawText(QPointF(text_x, text_y), label_text)
 
 
+# 撮影日時が「未設定」であることを表す番兵値（QDateTimeEdit の最小値と同一）
+_OBS_DT_UNSET = QDateTime(QDate(1990, 1, 1), QTime(0, 0, 0))
+
+
 class CalibrationDialog(QDialog):
     """星空静止画から手動で星を同定し、天球較正プロファイルを作成・管理するダイアログ。"""
 
@@ -257,6 +263,7 @@ class CalibrationDialog(QDialog):
         self._points: list[_ControlPoint] = []
         self._fitted_model: CalibrationModel | None = None
         self._last_saved_profile_name: str | None = None
+        self._setting_obs_datetime = False
         self._catalog_stars: list[dict[str, Any]] = load_bright_stars_catalog()
 
         self._build_ui()
@@ -411,11 +418,19 @@ class CalibrationDialog(QDialog):
         self.tz_offset_spin.valueChanged.connect(self._on_calibration_inputs_changed)
         site_form.addRow("UTC 時差:", self.tz_offset_spin)
 
-        self.obs_datetime_edit = QDateTimeEdit(QDateTime.currentDateTime(), site_group)
+        # 撮影日時は「現在時刻」を既定にせず、ファイル名/ATOM パスから推定できた場合のみ自動設定する。
+        # 推定できない場合は未設定のままとし、明示入力があるまで較正を実行できない。
+        self.obs_datetime_edit = QDateTimeEdit(site_group)
         self.obs_datetime_edit.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
         self.obs_datetime_edit.setCalendarPopup(True)
-        self.obs_datetime_edit.dateTimeChanged.connect(self._on_calibration_inputs_changed)
+        self.obs_datetime_edit.setMinimumDateTime(_OBS_DT_UNSET)
+        self.obs_datetime_edit.setDateTime(_OBS_DT_UNSET)
+        self.obs_datetime_edit.setSpecialValueText("未設定（入力必須）")
+        self.obs_datetime_edit.dateTimeChanged.connect(self._on_obs_datetime_changed)
         site_form.addRow("撮影日時 (現地時刻):", self.obs_datetime_edit)
+        self.obs_datetime_note = QLabel("画像を読み込むとファイル名から撮影日時を推定します。", site_group)
+        self.obs_datetime_note.setWordWrap(True)
+        site_form.addRow("", self.obs_datetime_note)
         right_layout.addWidget(site_group)
         # 4. 較正実行・保存
         calib_group = QGroupBox("4. 較正実行・プロファイル保存", right_container)
@@ -532,6 +547,7 @@ class CalibrationDialog(QDialog):
             return False
         self._image = image
         self._image_path = path
+        self._estimate_observation_datetime(path)
         self._points.clear()
         self._invalidate_fit()
         self.image_info_label.setText(f"{path.name} ({image.width()} x {image.height()} px)")
@@ -539,6 +555,45 @@ class CalibrationDialog(QDialog):
         self._refresh_points_table()
         self._update_button_states()
         return True
+
+    def has_observation_datetime(self) -> bool:
+        """撮影日時が設定済み（推定または明示入力）かどうか。"""
+        return self.obs_datetime_edit.dateTime() > self.obs_datetime_edit.minimumDateTime()
+
+    def _estimate_observation_datetime(self, path: Path) -> None:
+        """画像パスから撮影日時を推定して設定する。推定できなければ未設定へ戻す。"""
+        inferred = infer_capture_datetime(path)
+        self._setting_obs_datetime = True
+        try:
+            if inferred is None:
+                self.obs_datetime_edit.setDateTime(_OBS_DT_UNSET)
+                self.obs_datetime_note.setStyleSheet("color: #fbbf24;")
+                self.obs_datetime_note.setText(
+                    "警告: ファイル名・パスから撮影日時を推定できません。"
+                    "現地時刻で明示的に入力してください（入力するまで較正を実行できません）。"
+                )
+            else:
+                dt, basis = inferred
+                self.obs_datetime_edit.setDateTime(
+                    QDateTime(
+                        QDate(dt.year, dt.month, dt.day),
+                        QTime(dt.hour, dt.minute, dt.second),
+                    )
+                )
+                self.obs_datetime_note.setStyleSheet("")
+                self.obs_datetime_note.setText(
+                    f"{basis}から推定しました。実際の撮影日時と異なる場合は修正してください。"
+                )
+        finally:
+            self._setting_obs_datetime = False
+
+    def _on_obs_datetime_changed(self) -> None:
+        if not self._setting_obs_datetime:
+            if self.has_observation_datetime():
+                self.obs_datetime_note.setStyleSheet("")
+                self.obs_datetime_note.setText("撮影日時: 手入力")
+        self._on_calibration_inputs_changed()
+        self._update_button_states()
 
     def _invalidate_fit(self) -> None:
         self._fitted_model = None
@@ -756,6 +811,12 @@ class CalibrationDialog(QDialog):
                 is_error=True,
             )
             return
+        if not self.has_observation_datetime():
+            self._set_calibration_message(
+                "警告: 撮影日時が未設定です。現地時刻で撮影日時を入力してください。",
+                is_error=True,
+            )
+            return
         site = self._parse_observer_site()
         if site is None:
             return
@@ -795,11 +856,18 @@ class CalibrationDialog(QDialog):
             return
         self._fitted_model = model
         summary = model.summary
-        self._set_calibration_message(
+        message = (
             f"較正成功: 次数={summary.degree}次 / 星数={summary.star_count}個 / "
-            f"RMS={summary.rms_error_deg:.3f}° / 最大残差={summary.max_error_deg:.3f}°",
-            is_error=False,
+            f"RMS={summary.rms_error_deg:.3f}° / 最大残差={summary.max_error_deg:.3f}°"
         )
+        below = stars_below_horizon(correspondences, site, obs_utc)
+        if below:
+            names = ", ".join(f"{name}(高度 {alt:.1f}°)" for name, alt in below)
+            message += (
+                f"\n警告: 地平線下の基準星があります: {names}。"
+                "撮影日時・UTC 時差・観測地（緯度経度の符号）を確認してください。"
+            )
+        self._set_calibration_message(message, is_error=bool(below))
         self._update_button_states()
 
     def _on_save_profile(self) -> None:
@@ -880,6 +948,8 @@ class CalibrationDialog(QDialog):
         self.clear_points_btn.setEnabled(has_image and has_points)
         self.assign_catalog_btn.setEnabled(has_image and has_point_sel and has_valid_catalog)
         self.assign_manual_btn.setEnabled(has_image and has_point_sel)
-        self.run_calibration_btn.setEnabled(has_image and assigned_count >= 6)
+        self.run_calibration_btn.setEnabled(
+            has_image and assigned_count >= 6 and self.has_observation_datetime()
+        )
         self.save_btn.setEnabled(has_image and has_fitted)
         self.delete_profile_btn.setEnabled(has_profile_sel)
