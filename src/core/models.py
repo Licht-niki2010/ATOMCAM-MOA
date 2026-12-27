@@ -115,6 +115,10 @@ class DetectionRecord:
     track_length_deg: float | None = None
     merged_count: int = 1
 
+    # バッチA: 検出に使った動画のフレームサイズ（較正画像との解像度比換算用）
+    frame_width: int | None = None
+    frame_height: int | None = None
+
     def __post_init__(self) -> None:
         if not isinstance(self.source_mp4, Path):
             self.source_mp4 = Path(self.source_mp4)

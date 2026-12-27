@@ -113,15 +113,23 @@ def _apply_celestial_postprocess(
             calibration_model.site.timezone_offset_hours,
         )
 
+        # 較正画像と動画の解像度が異なる場合は、動画座標を較正画像の座標系へ比率換算する
+        frame_size = (
+            (rec.frame_width, rec.frame_height)
+            if rec.frame_width and rec.frame_height
+            else None
+        )
         start_ra, start_dec = calibration_model.pixel_to_radec(
             rec.start_px[0],
             rec.start_px[1],
             obs_dt_utc,
+            frame_size,
         )
         end_ra, end_dec = calibration_model.pixel_to_radec(
             rec.end_px[0],
             rec.end_px[1],
             obs_dt_utc,
+            frame_size,
         )
 
         rec.start_radec = (float(start_ra), float(start_dec))
@@ -160,6 +168,27 @@ def _apply_celestial_postprocess(
         log(
             f"警告: 天球処理中に例外が発生したため該当レコードの天球情報をスキップしました "
             f"({rec.output_jpg.name}): {exc}"
+        )
+
+
+def _log_resolution_mismatch(
+    calibration_model: CalibrationModel,
+    rec: DetectionRecord,
+    log: LogCallback,
+) -> None:
+    """較正画像と動画の解像度が異なる場合に、比率換算する旨（縦横比が違えば警告）をログへ出す。"""
+    fw, fh = rec.frame_width, rec.frame_height
+    cw, ch = calibration_model.image_width, calibration_model.image_height
+    if not fw or not fh or (fw == cw and fh == ch):
+        return
+    log(
+        f"情報: 較正画像 ({cw}x{ch}) と動画 ({fw}x{fh}) の解像度が異なるため、"
+        f"座標を比率換算して天球座標へ変換します"
+    )
+    if abs((fw / fh) - (cw / ch)) / (cw / ch) > 0.01:
+        log(
+            "警告: 較正画像と動画の縦横比が異なります。単純な比率換算では誤差が大きくなる"
+            "可能性があるため、同じ縦横比の画像で較正し直すことを推奨します"
         )
 
 
@@ -565,6 +594,8 @@ def run_detection(
                     engine.release()
                 continue
 
+            if calibration_model is not None and file_records:
+                _log_resolution_mismatch(calibration_model, file_records[0], _log)
             for rec in file_records:
                 _apply_precise_timing(rec, item.base_datetime)  # v1.2
                 if calibration_model is not None:

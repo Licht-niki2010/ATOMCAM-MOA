@@ -100,6 +100,36 @@ def parse_atom_datetime_from_path(file_path: Path) -> tuple[str, str, str, datet
     return date_str, hour_str, minute_str, dt
 
 
+# 「YYYYMMDDHHMMSS」または「YYYYMMDD_HHMMSS」「YYYYMMDD-HHMMSS」を含むファイル名
+_RE_STAMP_14 = re.compile(r"(?<!\d)(\d{8})[_-]?(\d{6})(?!\d)")
+
+
+def infer_capture_datetime(file_path: Path) -> tuple[datetime, str] | None:
+    """画像・動画のパスから撮影日時（現地時刻）を推定する。(日時, 根拠) か None を返す。
+
+    優先順位:
+        1. ATOM Cam 階層パス (…/YYYYMMDD/HH/MM.ext)
+        2. ファイル名中の YYYYMMDDHHMMSS（区切り _ / - 可）
+    ファイルの更新時刻は撮影時刻と無関係になりやすいため、較正用途では使用しない。
+    """
+    path = Path(file_path)
+    minute_str, hour_str, date_str = path.stem, path.parent.name, path.parent.parent.name
+    if _RE_MIN_MP4.match(minute_str) and _RE_HOUR_DIR.match(hour_str) and _RE_DATE_DIR.match(date_str):
+        try:
+            dt = datetime.strptime(f"{date_str}{hour_str}{minute_str}", "%Y%m%d%H%M")
+            return dt, "ATOM Cam 階層パス"
+        except ValueError:
+            pass
+    for m in _RE_STAMP_14.finditer(path.stem):
+        try:
+            dt = datetime.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+        except ValueError:
+            continue
+        if 1990 <= dt.year <= 2100:
+            return dt, "ファイル名の日時"
+    return None
+
+
 def _get_file_mtime_local(file_path: Path) -> datetime:
     """ファイルの更新時刻をローカル時刻の datetime（秒精度）として取得する。"""
     ts = file_path.stat().st_mtime

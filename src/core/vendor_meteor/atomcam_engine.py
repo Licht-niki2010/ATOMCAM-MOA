@@ -967,6 +967,8 @@ class DetectMeteor:
                                         fps=self.FPS,
                                         direction_known=measurement.direction_known,
                                         duration_sec=measurement.duration_sec,
+                                        frame_width=self.WIDTH,
+                                        frame_height=self.HEIGHT,
                                     )
                                 )
                     else:
