@@ -196,6 +196,23 @@ def radec_to_altaz(
     return math.degrees(alt_rad), az_deg
 
 
+def stars_below_horizon(
+    stars: list[StarCorrespondence],
+    site: ObserverSite,
+    obs_dt_utc: datetime,
+) -> list[tuple[str, float]]:
+    """観測日時・観測地で地平線下 (高度 <= 0°) にある基準星の (名前, 高度) を返す。
+
+    基準星が地平線下になるのは、撮影日時・UTC 時差・観測地の入力誤りを強く示唆する。
+    """
+    below: list[tuple[str, float]] = []
+    for star in stars:
+        alt_deg, _az = radec_to_altaz(star.ra_deg, star.dec_deg, obs_dt_utc, site)
+        if alt_deg <= 0.0:
+            below.append((star.star_name, alt_deg))
+    return below
+
+
 def altaz_to_radec(
     alt_deg: float,
     az_deg: float,
@@ -324,6 +341,28 @@ class CalibrationModel:
         half_h = max(1.0, self.image_height / 2.0)
         return (px - half_w) / half_w, (py - half_h) / half_h
 
+    def scale_pixel_from_frame(
+        self,
+        px: float,
+        py: float,
+        frame_width: int | None,
+        frame_height: int | None,
+    ) -> tuple[float, float]:
+        """動画フレーム座標を較正画像の座標系へ比率換算する。
+
+        較正画像と動画の解像度が異なる場合 (例: 較正 1280x720 / 動画 1920x1080) に、
+        px * image_width / frame_width, py * image_height / frame_height を返す。
+        frame_width / frame_height が未指定・0 以下、または同一解像度なら座標をそのまま返す。
+        """
+        if not frame_width or not frame_height or frame_width <= 0 or frame_height <= 0:
+            return px, py
+        if frame_width == self.image_width and frame_height == self.image_height:
+            return px, py
+        return (
+            px * self.image_width / frame_width,
+            py * self.image_height / frame_height,
+        )
+
     def pixel_to_neu(self, px: float, py: float) -> tuple[float, float, float]:
         """ピクセル座標 (px, py) を予測地平単位ベクトル (N, E, U) へ変換する。"""
         xn, yn = self._normalize_pixel(px, py)
@@ -336,8 +375,19 @@ class CalibrationModel:
             raise ValueError("較正モデルの予測ベクトルがゼロになりました。")
         return n / norm, e / norm, u / norm
 
-    def pixel_to_altaz(self, px: float, py: float) -> tuple[float, float]:
-        """ピクセル座標 (px, py) を地平座標 (Alt, Az) へ変換する。"""
+    def pixel_to_altaz(
+        self,
+        px: float,
+        py: float,
+        frame_size: tuple[int, int] | None = None,
+    ) -> tuple[float, float]:
+        """ピクセル座標 (px, py) を地平座標 (Alt, Az) へ変換する。
+
+        frame_size=(幅, 高さ) を渡すと、px/py をその解像度の動画座標とみなし、
+        較正画像の解像度へ比率換算してから変換する。
+        """
+        if frame_size is not None:
+            px, py = self.scale_pixel_from_frame(px, py, frame_size[0], frame_size[1])
         n, e, u = self.pixel_to_neu(px, py)
         return neu_to_altaz(n, e, u)
 
@@ -346,9 +396,10 @@ class CalibrationModel:
         px: float,
         py: float,
         obs_dt_utc: datetime,
+        frame_size: tuple[int, int] | None = None,
     ) -> tuple[float, float]:
         """ピクセル座標 (px, py) と観測時刻から赤道座標 (RA, Dec) へ変換する。"""
-        alt_deg, az_deg = self.pixel_to_altaz(px, py)
+        alt_deg, az_deg = self.pixel_to_altaz(px, py, frame_size)
         return altaz_to_radec(alt_deg, az_deg, obs_dt_utc, self.site)
 
     @classmethod

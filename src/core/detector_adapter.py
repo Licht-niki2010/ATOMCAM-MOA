@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import math
 import threading
-from datetime import timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -47,7 +47,7 @@ from .models import (
     SourceKind,
     VideoTaskItem,
 )
-from .vendor_meteor.atomcam_engine import DetectMeteor, build_auto_mask
+from .vendor_meteor.atomcam_engine import DetectMeteor, build_auto_mask, frame_to_datetime
 
 LogCallback = Callable[[str], None]
 FileProgressCallback = Callable[[int, int, VideoTaskItem], None]
@@ -113,15 +113,23 @@ def _apply_celestial_postprocess(
             calibration_model.site.timezone_offset_hours,
         )
 
+        # 較正画像と動画の解像度が異なる場合は、動画座標を較正画像の座標系へ比率換算する
+        frame_size = (
+            (rec.frame_width, rec.frame_height)
+            if rec.frame_width and rec.frame_height
+            else None
+        )
         start_ra, start_dec = calibration_model.pixel_to_radec(
             rec.start_px[0],
             rec.start_px[1],
             obs_dt_utc,
+            frame_size,
         )
         end_ra, end_dec = calibration_model.pixel_to_radec(
             rec.end_px[0],
             rec.end_px[1],
             obs_dt_utc,
+            frame_size,
         )
 
         rec.start_radec = (float(start_ra), float(start_dec))
@@ -163,29 +171,47 @@ def _apply_celestial_postprocess(
         )
 
 
-def _apply_precise_timing(rec: DetectionRecord, exposure: int) -> None:
+def _log_resolution_mismatch(
+    calibration_model: CalibrationModel,
+    rec: DetectionRecord,
+    log: LogCallback,
+) -> None:
+    """較正画像と動画の解像度が異なる場合に、比率換算する旨（縦横比が違えば警告）をログへ出す。"""
+    fw, fh = rec.frame_width, rec.frame_height
+    cw, ch = calibration_model.image_width, calibration_model.image_height
+    if not fw or not fh or (fw == cw and fh == ch):
+        return
+    log(
+        f"情報: 較正画像 ({cw}x{ch}) と動画 ({fw}x{fh}) の解像度が異なるため、"
+        f"座標を比率換算して天球座標へ変換します"
+    )
+    if abs((fw / fh) - (cw / ch)) / (cw / ch) > 0.01:
+        log(
+            "警告: 較正画像と動画の縦横比が異なります。単純な比率換算では誤差が大きくなる"
+            "可能性があるため、同じ縦横比の画像で較正し直すことを推奨します"
+        )
+
+
+def _apply_precise_timing(
+    rec: DetectionRecord, base_datetime: datetime | None
+) -> None:
     """v1.2: 出現・消失フレームと FPS から秒以下の精密時刻を算出する。
 
-    detected_at は検出チャンクの終端時刻なので、チャンク開始時刻は
-    detected_at - exposure 秒。出現フレームはファイル先頭からの絶対番号
-    (appear_frame) で、チャンク先頭フレーム (chunk_start_frame) との差を
-    FPS で割るとチャンク開始からの経過秒になる。
+    appear_frame / disappear_frame はファイル先頭からの絶対フレーム番号なので、
+    精密時刻は「ファイル先頭の基準日時 + フレーム番号 / FPS」で直接算出する
+    （検出時刻 detected_at やチャンク長の名目値には依存しない）。
+    基準日時が無い（日時不明モード）場合は算出しない。
     """
     if (
-        rec.appear_frame is None
+        base_datetime is None
+        or rec.appear_frame is None
         or rec.disappear_frame is None
-        or rec.chunk_start_frame is None
         or rec.fps is None
         or rec.fps <= 0
     ):
         return
-    chunk_start_at = rec.detected_at - timedelta(seconds=exposure)
-    rec.appeared_at = chunk_start_at + timedelta(
-        seconds=(rec.appear_frame - rec.chunk_start_frame) / rec.fps
-    )
-    rec.disappeared_at = chunk_start_at + timedelta(
-        seconds=(rec.disappear_frame - rec.chunk_start_frame) / rec.fps
-    )
+    rec.appeared_at = frame_to_datetime(base_datetime, rec.appear_frame, rec.fps)
+    rec.disappeared_at = frame_to_datetime(base_datetime, rec.disappear_frame, rec.fps)
 
 
 def _track_angle_deg(a: DetectionRecord, b: DetectionRecord) -> float:
@@ -213,14 +239,25 @@ def _point_line_distance(
     return abs((p[0] - ax) * dy - (p[1] - ay) * dx) / length
 
 
-def _is_boundary_duplicate(a: DetectionRecord, b: DetectionRecord, exposure: int) -> bool:
-    """b が a の直後チャンクで検出された同一流星の重複候補かどうかを判定する。
+def _dedup_window_sec(exposure: int) -> float:
+    """重複候補とみなす検出時刻差の上限（秒）。"""
+    return float(max(2 * exposure, 2))
+
+
+def _is_boundary_duplicate(
+    a: DetectionRecord,
+    b: DetectionRecord,
+    exposure: int,
+    a_time: datetime | None = None,
+) -> bool:
+    """b が a の後続チャンクで検出された同一流星の重複候補かどうかを判定する。
 
     条件: 検出時刻差が露出2回分以内、軌跡の角度差 15° 以内、b の両端点が
     a の軌跡直線から 32px 以内、軸方向の区間ギャップが 160px 以内。
+    a_time には a が最後に統合した候補の検出時刻を渡す（未指定なら a.detected_at）。
     """
-    dt = (b.detected_at - a.detected_at).total_seconds()
-    if dt <= 0 or dt > max(2 * exposure, 2):
+    dt = (b.detected_at - (a_time or a.detected_at)).total_seconds()
+    if dt <= 0 or dt > _dedup_window_sec(exposure):
         return False
     if a.start_px is None or a.end_px is None or b.start_px is None or b.end_px is None:
         return False
@@ -246,6 +283,44 @@ def _is_boundary_duplicate(a: DetectionRecord, b: DetectionRecord, exposure: int
     return gap <= 160.0
 
 
+def _resolve_merged_axis(
+    a: DetectionRecord, b: DetectionRecord
+) -> tuple[tuple[float, float], bool]:
+    """統合後の進行方向の単位ベクトルと、時系列から向きを確定できたかを返す。
+
+    a は時間的に先、b は後のチャンクなので、a の中点 → b の中点のベクトルが
+    流星の進行方向を表す。軌跡の軸 (a の始点→終点) との内積が負なら反転する。
+    中点間距離が小さく信頼できない場合は、既知の向き (a → b の順) を優先し、
+    それも無ければ向きは未確定 (False) とする。
+    """
+    ax, ay = a.end_px[0] - a.start_px[0], a.end_px[1] - a.start_px[1]
+    bx, by = b.end_px[0] - b.start_px[0], b.end_px[1] - b.start_px[1]
+    la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+    if la <= 0 and lb <= 0:
+        return (1.0, 0.0), False
+    # 軸の基準は長い方の軌跡（a の向きが不定でも b を使える）
+    if la >= lb:
+        ux, uy = ax / la, ay / la
+    else:
+        ux, uy = bx / lb, by / lb
+
+    mid_a = ((a.start_px[0] + a.end_px[0]) / 2.0, (a.start_px[1] + a.end_px[1]) / 2.0)
+    mid_b = ((b.start_px[0] + b.end_px[0]) / 2.0, (b.start_px[1] + b.end_px[1]) / 2.0)
+    vx, vy = mid_b[0] - mid_a[0], mid_b[1] - mid_a[1]
+    v_len = math.hypot(vx, vy)
+    min_shift = max(5.0, 0.1 * min(x for x in (la, lb) if x > 0))
+    if v_len >= min_shift:
+        if ux * vx + uy * vy < 0:
+            ux, uy = -ux, -uy
+        return (ux, uy), True
+
+    # 時系列方向が信頼できない: エンジンが確定していた向きを使う（a を優先）
+    for rec, (dx, dy, length) in ((a, (ax, ay, la)), (b, (bx, by, lb))):
+        if rec.direction_known and length > 0:
+            return (dx / length, dy / length), True
+    return (ux, uy), False
+
+
 def _absorb_duplicate(
     a: DetectionRecord,
     b: DetectionRecord,
@@ -254,36 +329,46 @@ def _absorb_duplicate(
     max_perp_deg: float,
     log: LogCallback,
 ) -> None:
-    """重複候補 b を a へ統合する（軌跡の外側端点・時刻範囲・件数を引き継ぐ）。"""
-    # 軌跡端点: a の軸方向で最も外側の端点を新しい始点・終点とする
-    ax, ay = a.end_px[0] - a.start_px[0], a.end_px[1] - a.start_px[1]
-    la = math.hypot(ax, ay)
-    if la > 0:
-        ux, uy = ax / la, ay / la
+    """重複候補 b を a へ統合する（軌跡の外側端点・時刻範囲・件数を引き継ぐ）。
+
+    a が時間的に先、b が後のチャンクであることを前提に、a 中点 → b 中点で
+    進行方向を確定してから、軸方向の最も外側の点を始点・終点とする。
+    """
+    if a.start_px is not None and a.end_px is not None and b.start_px is not None and b.end_px is not None:
+        (ux, uy), known = _resolve_merged_axis(a, b)
+        points = [a.start_px, a.end_px, b.start_px, b.end_px]
 
         def proj(p: tuple[float, float]) -> float:
-            return (p[0] - a.start_px[0]) * ux + (p[1] - a.start_px[1]) * uy
+            return p[0] * ux + p[1] * uy
 
-        points = [a.start_px, a.end_px, b.start_px, b.end_px]
         a.start_px = min(points, key=proj)
         a.end_px = max(points, key=proj)
-    # 時刻範囲: フレーム番号は同一ファイル内の絶対番号なので直接 min/max できる
-    if a.appear_frame is not None and b.appear_frame is not None:
-        a.appear_frame = min(a.appear_frame, b.appear_frame)
-    if a.disappear_frame is not None and b.disappear_frame is not None:
-        a.disappear_frame = max(a.disappear_frame, b.disappear_frame)
-    if (
-        a.appear_frame is not None
+        a.direction_known = known
+    else:
+        a.direction_known = a.direction_known or b.direction_known
+
+    same_file = a.source_mp4 == b.source_mp4
+    # フレーム番号はファイル内の番号なので、同一ファイルのときだけ統合する
+    if same_file:
+        if a.appear_frame is not None and b.appear_frame is not None:
+            a.appear_frame = min(a.appear_frame, b.appear_frame)
+        if a.disappear_frame is not None and b.disappear_frame is not None:
+            a.disappear_frame = max(a.disappear_frame, b.disappear_frame)
+    # 時刻範囲は絶対時刻 (appeared_at / disappeared_at) で統合する（ファイル境界をまたいでも有効）
+    if a.appeared_at is not None and b.appeared_at is not None:
+        a.appeared_at = min(a.appeared_at, b.appeared_at)
+    if a.disappeared_at is not None and b.disappeared_at is not None:
+        a.disappeared_at = max(a.disappeared_at, b.disappeared_at)
+    if a.appeared_at is not None and a.disappeared_at is not None:
+        a.duration_sec = (a.disappeared_at - a.appeared_at).total_seconds()
+    elif (
+        same_file
+        and a.appear_frame is not None
         and a.disappear_frame is not None
         and a.fps
         and a.fps > 0
     ):
         a.duration_sec = (a.disappear_frame - a.appear_frame) / a.fps
-    if a.appeared_at is not None and b.appeared_at is not None:
-        a.appeared_at = min(a.appeared_at, b.appeared_at)
-    if a.disappeared_at is not None and b.disappeared_at is not None:
-        a.disappeared_at = max(a.disappeared_at, b.disappeared_at)
-    a.direction_known = a.direction_known or b.direction_known
     a.merged_count += b.merged_count
     # 軌跡が伸びたため、天球情報は統合後の端点で再計算する
     if calibration_model is not None:
@@ -295,6 +380,100 @@ def _absorb_duplicate(
         )
 
 
+class _DuplicateMerger:
+    """チャンク境界・ファイル境界をまたぐ重複候補を逐次統合する。
+
+    直近 (数秒以内) の全候補を「統合先候補」として保持し、新しい候補 b を
+    新しい順に全候補と比較して、最初に重複と判定したものへ統合する。
+    統合先が後続候補を受け取るたびに「最後に統合した時刻」を更新するため、
+    3 チャンク以上にまたがる長い流星も 1 件にまとまる。
+    ファイル境界をまたぐ統合のため、まだ後続候補を受け取り得る候補は確定せずに
+    保持し、feed() / finish() の戻り値として確定済みのものだけを返す。
+    """
+
+    def __init__(
+        self,
+        *,
+        exposure: int,
+        calibration_model: CalibrationModel | None,
+        max_perp_deg: float,
+        log: LogCallback,
+    ) -> None:
+        self._exposure = exposure
+        self._calibration_model = calibration_model
+        self._max_perp_deg = max_perp_deg
+        self._log = log
+        self._recent: list[DetectionRecord] = []
+        self._last_seen: dict[int, datetime] = {}
+
+    def _can_merge_pair(self, a: DetectionRecord, b: DetectionRecord) -> bool:
+        if a.source_mp4 != b.source_mp4 and (
+            _is_unknown_datetime(a.detected_at) or _is_unknown_datetime(b.detected_at)
+        ):
+            # 日時不明モードの時刻はファイルごとの相対値なので、ファイル間では統合しない
+            return False
+        return _is_boundary_duplicate(
+            a, b, self._exposure, a_time=self._last_seen.get(id(a))
+        )
+
+    def feed(
+        self,
+        records: list[DetectionRecord],
+        next_file_start: datetime | None = None,
+    ) -> list[DetectionRecord]:
+        """1 ファイル分の候補を投入し、確定した（もう統合されない）候補を返す。
+
+        next_file_start: 今回のファイルの基準日時。これ以降のファイルの候補は
+        この時刻より前には現れないため、窓外になった保持候補を確定できる。
+        """
+        for rec in sorted(records, key=lambda r: r.detected_at):
+            target = None
+            for cand in reversed(self._recent):
+                if self._can_merge_pair(cand, rec):
+                    target = cand
+                    break
+            if target is None:
+                self._recent.append(rec)
+                self._last_seen[id(rec)] = rec.detected_at
+                continue
+            _absorb_duplicate(
+                target,
+                rec,
+                calibration_model=self._calibration_model,
+                max_perp_deg=self._max_perp_deg,
+                log=self._log,
+            )
+            self._last_seen[id(target)] = rec.detected_at
+            self._log(
+                f"重複統合: {rec.detected_at_str} の候補は直前の候補と同一流星とみなし"
+                f"統合しました（出力ファイルは両方とも残ります）"
+            )
+        return self._finalize(next_file_start)
+
+    def _finalize(self, boundary: datetime | None) -> list[DetectionRecord]:
+        if boundary is None:
+            return []
+        window = _dedup_window_sec(self._exposure)
+        done: list[DetectionRecord] = []
+        keep: list[DetectionRecord] = []
+        for rec in self._recent:
+            last = self._last_seen.get(id(rec), rec.detected_at)
+            if (boundary - last).total_seconds() > window:
+                done.append(rec)
+                self._last_seen.pop(id(rec), None)
+            else:
+                keep.append(rec)
+        self._recent = keep
+        return done
+
+    def finish(self) -> list[DetectionRecord]:
+        """保持中の全候補を確定して返す（処理終了・中断時）。"""
+        done = list(self._recent)
+        self._recent = []
+        self._last_seen.clear()
+        return done
+
+
 def _merge_duplicate_records(
     records: list[DetectionRecord],
     *,
@@ -303,27 +482,17 @@ def _merge_duplicate_records(
     max_perp_deg: float,
     log: LogCallback,
 ) -> list[DetectionRecord]:
-    """v1.2: 同一ファイル内でチャンク境界をまたいだ重複候補を統合する。"""
+    """v1.2: 候補リスト内の重複候補（チャンク・ファイル境界）を統合して返す。"""
     if len(records) < 2:
         return records
-    ordered = sorted(records, key=lambda r: r.detected_at)
-    merged: list[DetectionRecord] = []
-    for rec in ordered:
-        if merged and _is_boundary_duplicate(merged[-1], rec, exposure):
-            _absorb_duplicate(
-                merged[-1],
-                rec,
-                calibration_model=calibration_model,
-                max_perp_deg=max_perp_deg,
-                log=log,
-            )
-            log(
-                f"重複統合: {rec.detected_at_str} の候補は直前の候補と同一流星とみなし"
-                f"統合しました（出力ファイルは両方とも残ります）"
-            )
-        else:
-            merged.append(rec)
-    return merged
+    merger = _DuplicateMerger(
+        exposure=exposure,
+        calibration_model=calibration_model,
+        max_perp_deg=max_perp_deg,
+        log=log,
+    )
+    merger.feed(records)
+    return sorted(merger.finish(), key=lambda r: r.detected_at)
 
 
 def run_detection(
@@ -367,68 +536,86 @@ def run_detection(
             f"較正モデル適用: プロファイル={profile_name} / "
             f"観測地={site_name} / 輻射点許容角={max_perp_deg:.1f}°"
         )
-    for index, item in enumerate(items, start=1):
-        if cancel_event is not None and cancel_event.is_set():
-            _log("情報: 中断要求を検出したため、後続ファイルの処理を停止します。")
-            break
+    merger = (
+        _DuplicateMerger(
+            exposure=config.exposure,
+            calibration_model=calibration_model,
+            max_perp_deg=max_perp_deg,
+            log=_log,
+        )
+        if config.dedup_enabled
+        else None
+    )
 
-        if file_progress_callback is not None:
-            file_progress_callback(index, total_files, item)
-
-        if frame_progress_callback is not None:
-            frame_progress_callback(0, None)
-
-        if not item.mp4_path.exists() or not item.mp4_path.is_file():
-            _log(f"警告: ファイルが見つからないためスキップします: {item.mp4_path}")
-            continue
-
-        _log(f"[{index}/{total_files}] Processing: {item.mp4_path}")
-
-        engine: DetectMeteor | None = None
-        try:
-            engine = DetectMeteor(
-                file_path=item.mp4_path,
-                mask=mask_path,
-                minLineLength=config.min_length,
-                opencl=config.use_opencl,
-                base_datetime=item.base_datetime,
-                log_callback=_log,
-                progress_callback=frame_progress_callback,
-                cancel_event=cancel_event,
-                is_atomcam_hierarchy=(item.source_kind == SourceKind.ATOMCAM),
-            )
-            file_records = engine.meteor(
-                exposure=config.exposure,
-                output=config.output_dir,
-            )
-        except Exception as exc:
-            _log(f"エラー: ファイル処理中に例外が発生したためスキップします ({item.mp4_path.name}): {exc}")
-            if engine is not None:
-                engine.release()
-            continue
-
-        for rec in file_records:
-            _apply_precise_timing(rec, config.exposure)  # v1.2
-            if calibration_model is not None:
-                _apply_celestial_postprocess(
-                    rec=rec,
-                    calibration_model=calibration_model,
-                    max_perp_deg=max_perp_deg,
-                    log=_log,
-                )
-        # v1.2: チャンク境界をまたいだ重複候補を統合してから通知する
-        if config.dedup_enabled:
-            file_records = _merge_duplicate_records(
-                file_records,
-                exposure=config.exposure,
-                calibration_model=calibration_model,
-                max_perp_deg=max_perp_deg,
-                log=_log,
-            )
-        for rec in file_records:
+    def _emit(recs: list[DetectionRecord]) -> None:
+        for rec in recs:
             all_records.append(rec)
             if record_callback is not None:
                 record_callback(rec)
+
+    try:
+        for index, item in enumerate(items, start=1):
+            if cancel_event is not None and cancel_event.is_set():
+                _log("情報: 中断要求を検出したため、後続ファイルの処理を停止します。")
+                break
+
+            if file_progress_callback is not None:
+                file_progress_callback(index, total_files, item)
+
+            if frame_progress_callback is not None:
+                frame_progress_callback(0, None)
+
+            if not item.mp4_path.exists() or not item.mp4_path.is_file():
+                _log(f"警告: ファイルが見つからないためスキップします: {item.mp4_path}")
+                continue
+
+            _log(f"[{index}/{total_files}] Processing: {item.mp4_path}")
+
+            engine: DetectMeteor | None = None
+            try:
+                engine = DetectMeteor(
+                    file_path=item.mp4_path,
+                    mask=mask_path,
+                    minLineLength=config.min_length,
+                    opencl=config.use_opencl,
+                    base_datetime=item.base_datetime,
+                    log_callback=_log,
+                    progress_callback=frame_progress_callback,
+                    cancel_event=cancel_event,
+                    is_atomcam_hierarchy=(item.source_kind == SourceKind.ATOMCAM),
+                )
+                file_records = engine.meteor(
+                    exposure=config.exposure,
+                    output=config.output_dir,
+                )
+            except Exception as exc:
+                _log(f"エラー: ファイル処理中に例外が発生したためスキップします ({item.mp4_path.name}): {exc}")
+                if engine is not None:
+                    engine.release()
+                continue
+
+            if calibration_model is not None and file_records:
+                _log_resolution_mismatch(calibration_model, file_records[0], _log)
+            for rec in file_records:
+                _apply_precise_timing(rec, item.base_datetime)  # v1.2
+                if calibration_model is not None:
+                    _apply_celestial_postprocess(
+                        rec=rec,
+                        calibration_model=calibration_model,
+                        max_perp_deg=max_perp_deg,
+                        log=_log,
+                    )
+            # v1.2: チャンク境界・ファイル境界をまたいだ重複候補を統合してから通知する。
+            #       ファイル末尾の候補は次ファイルの先頭候補と統合され得るため、
+            #       窓外になるまで確定（通知）を保留する。
+            if merger is not None:
+                _emit(merger.feed(file_records, next_file_start=item.base_datetime))
+            else:
+                _emit(file_records)
+    finally:
+        # 中断・例外でも保留中の候補を必ず通知する
+        if merger is not None:
+            _emit(merger.finish())
 
     _log(f"検出完了: 合計 {len(all_records)} 件の候補を検出しました。")
     return all_records

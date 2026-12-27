@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import math
+from datetime import datetime
 from pathlib import Path
 from typing import Sequence
 
@@ -31,6 +32,13 @@ CSV_HEADERS = [
     "輻射点距離(度)",
     "出現時刻(精密)",
     "統合数",
+    # --- バッチA で末尾に追加した列（既存列の順序・意味は変更していない） ---
+    "向き確定",
+    "消失時刻(精密)",
+    "始点X(px)",
+    "始点Y(px)",
+    "終点X(px)",
+    "終点Y(px)",
 ]
 
 
@@ -41,6 +49,19 @@ def _format_float(value: float | None, decimals: int) -> str:
     if not math.isfinite(numeric):
         return ""
     return f"{numeric:.{decimals}f}"
+
+
+def _format_time_ms(value: datetime | None) -> str:
+    """精密時刻を YYYY-MM-DD HH:MM:SS.mmm で返す（None は空文字）。"""
+    if value is None:
+        return ""
+    return value.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def _format_px(point: tuple[float, float] | None) -> tuple[str, str]:
+    if point is None:
+        return "", ""
+    return _format_float(point[0], 1), _format_float(point[1], 1)
 
 
 def _format_radec(radec: tuple[float, float] | None) -> tuple[str, str]:
@@ -68,6 +89,8 @@ def export_detections_csv(
         for rec in records:
             start_ra_str, start_dec_str = _format_radec(rec.start_radec)
             end_ra_str, end_dec_str = _format_radec(rec.end_radec)
+            start_x_str, start_y_str = _format_px(rec.start_px)
+            end_x_str, end_y_str = _format_px(rec.end_px)
 
             writer.writerow(
                 [
@@ -85,12 +108,14 @@ def export_detections_csv(
                     rec.shower_code or "",
                     rec.shower_name or "",
                     _format_float(rec.shower_perp_deg, 1),
-                    (
-                        rec.appeared_at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-                        if rec.appeared_at is not None
-                        else ""
-                    ),
+                    _format_time_ms(rec.appeared_at),
                     str(rec.merged_count),
+                    "1" if rec.direction_known else "0",
+                    _format_time_ms(rec.disappeared_at),
+                    start_x_str,
+                    start_y_str,
+                    end_x_str,
+                    end_y_str,
                 ]
             )
 

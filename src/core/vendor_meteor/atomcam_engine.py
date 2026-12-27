@@ -45,6 +45,10 @@
        start_px, end_px, appear_frame, disappear_frame, chunk_start_frame, fps,
        direction_known, duration_sec を推定して DetectionRecord へ記録する。
        計測処理でエラーが起きても検出結果自体は破棄せず返却する。
+   11. [バッチA] diff() が前チャンク最終フレームを持ち越して全隣接遷移を差分に含め、
+       減算方向を出現基準 (現 - 前) に統一した。旧挙動は diff_legacy() に残している
+       （検出件数が変わるため比較検証用）。FPS は 1〜120 にクランプし、精密時刻は
+       基準日時 + フレーム番号 / FPS で算出する。破損・途中 EOF の MP4 は警告ログを出す。
 """
 
 from __future__ import annotations
@@ -105,14 +109,69 @@ def brightest(img_list: list[np.ndarray | cv2.UMat]) -> np.ndarray | cv2.UMat:
     return output
 
 
-def diff(
+FPS_MIN = 1.0
+FPS_MAX = 120.0
+FPS_FALLBACK = 15.0
+# 想定総フレーム数に対し、これを下回る読み込みは「途中で終了」とみなす
+_TRUNCATION_RATIO = 0.95
+
+
+def normalize_fps(raw_fps: float) -> tuple[float, str | None]:
+    """VideoCapture が返した FPS を 1〜120 に収め、(FPS, 警告文 or None) を返す。
+
+    取得不能 (NaN / 0 以下) は ATOM Cam 標準の 15 を使う。それ以外は 1〜120 へクランプする。
+    """
+    try:
+        value = float(raw_fps)
+    except (TypeError, ValueError):
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0.0:
+        return FPS_FALLBACK, f"FPS を取得できなかったため {FPS_FALLBACK:g} fps として扱います (取得値: {raw_fps})"
+    if value < FPS_MIN:
+        return FPS_MIN, f"FPS が範囲外 ({value:g}) のため {FPS_MIN:g} fps に補正しました"
+    if value > FPS_MAX:
+        return FPS_MAX, f"FPS が範囲外 ({value:g}) のため {FPS_MAX:g} fps に補正しました"
+    return value, None
+
+
+def frame_to_offset_sec(frame_no: int, fps: float) -> float:
+    """ファイル先頭からのフレーム番号を経過秒へ変換する（FPS から直接算出）。"""
+    return float(frame_no) / float(fps)
+
+
+def frame_to_datetime(base_datetime: datetime, frame_no: int, fps: float) -> datetime:
+    """基準日時 (ファイル先頭の時刻) + フレーム番号 / FPS の精密時刻を返す。"""
+    return base_datetime + timedelta(seconds=frame_to_offset_sec(frame_no, fps))
+
+
+def check_truncated_read(
+    read_frames: int, total_frames: int | None, fps: float
+) -> str | None:
+    """読み込めたフレーム数が想定より極端に少ない（破損・途中 EOF）場合の警告文を返す。"""
+    if total_frames is None or total_frames <= 0:
+        if read_frames <= 0:
+            return "フレームを 1 枚も読み込めませんでした（ファイル破損の可能性）"
+        return None
+    missing = total_frames - read_frames
+    if read_frames <= 0:
+        return f"フレームを 1 枚も読み込めませんでした（想定 {total_frames} フレーム／ファイル破損の可能性）"
+    if read_frames < total_frames * _TRUNCATION_RATIO and missing > fps:
+        return (
+            f"動画が途中で終了しました（読み込み {read_frames} / 想定 {total_frames} フレーム、"
+            f"約 {missing / fps:.1f} 秒分が未処理）。ファイル破損・転送途中の可能性があります"
+        )
+    return None
+
+
+def diff_legacy(
     img_list: list[np.ndarray | cv2.UMat],
     mask: np.ndarray | cv2.UMat | None,
 ) -> list[np.ndarray | cv2.UMat]:
-    """画像リストから差分画像のリストを作成する（元の atomcam.py の実装をそのまま維持）。
+    """【旧実装・比較検証専用】元の atomcam.py の差分処理（バッチA以前の挙動）。
 
-    黒地に白 (255) で塗られた mask 領域は bitwise_or によって両画像とも 255 となり、
-    subtract 後に 0（黒）となることで検出対象から除外される。
+    チャンク末尾の遷移を落とし (zip(img_list[:-2], img_list[1:]))、
+    減算方向は「消滅側」(前フレーム - 次フレーム) だった。
+    本番の検出では使用せず、検出件数の変化を比較するテスト・検証スクリプト用に残している。
     """
     diff_list: list[np.ndarray | cv2.UMat] = []
     for img1, img2 in zip(img_list[:-2], img_list[1:]):
@@ -121,6 +180,32 @@ def diff(
             img2 = cv2.bitwise_or(img2, mask)
         diff_list.append(cv2.subtract(img1, img2))
     return diff_list
+
+
+def diff(
+    img_list: list[np.ndarray | cv2.UMat],
+    mask: np.ndarray | cv2.UMat | None,
+    prev_frame: np.ndarray | cv2.UMat | None = None,
+) -> list[np.ndarray | cv2.UMat]:
+    """画像リストから、隣接フレーム全遷移の差分画像リストを作成する。
+
+    - prev_frame を渡すと「前チャンクの最終フレーム」を先頭へ連結して差分を取るため、
+      チャンク境界の遷移 (前チャンク最終 → 今チャンク先頭) も欠落しない。
+      prev_frame が None の場合 (ファイル先頭のチャンク) は img_list 内の遷移のみ。
+    - 結果は len(frames) - 1 枚（frames = [prev_frame] + img_list）。diff_list[k] は
+      frames[k] → frames[k+1] の遷移。
+    - 減算方向は出現基準: cv2.subtract(現フレーム, 前フレーム)。
+      新しく明るくなった画素（流星の現在位置）だけが残り、消えた側は 0 になる。
+
+    黒地に白 (255) で塗られた mask 領域は bitwise_or によって両フレームとも 255 となり、
+    subtract 後に 0（黒）となることで検出対象から除外される。
+    """
+    frames = list(img_list) if prev_frame is None else [prev_frame, *img_list]
+    if len(frames) < 2:
+        return []
+    if mask is not None:
+        frames = [cv2.bitwise_or(f, mask) for f in frames]
+    return [cv2.subtract(curr, prev) for prev, curr in zip(frames[:-1], frames[1:])]
 
 
 def detect(
@@ -282,8 +367,15 @@ def _measure_track_and_timing(
     fps: float,
     frame_width: int,
     frame_height: int,
+    diff_frame_offset: int = 0,
 ) -> _TrackMeasurement:
-    """検出確定チャンクの線分統合・差分フレーム追跡により端点と出現/消滅フレームを求める。"""
+    """検出確定チャンクの線分統合・差分フレーム追跡により端点と出現/消滅フレームを求める。
+
+    diff_frame_offset: diff_list[0] の「現フレーム」(出現基準の差分で光点が現れる側) の
+    グローバルフレーム番号 = chunk_start_frame + diff_frame_offset。
+    前チャンク最終フレームを持ち越した場合は 0、ファイル先頭チャンクのように持ち越しが
+    無い場合は 1（diff_list[0] が frames[0]→frames[1] の遷移のため）。
+    """
     merged = _merge_collinear_segments(lines)
     if merged is None:
         return _TrackMeasurement()
@@ -365,10 +457,12 @@ def _measure_track_and_timing(
 
     k_first = active_samples[0][0]
     k_last = active_samples[-1][0]
-    # diff_list[k] は img_list[k] と img_list[k+1] の差分のため、
-    # 出現は先頭側 k_first、消滅は後端側 k_last + 1 とする
-    appear_frame = chunk_start_frame + k_first
-    disappear_frame = chunk_start_frame + k_last + 1
+    # 出現基準の差分 diff_list[k] は「現フレームで新たに明るくなった画素」を示す。
+    # 現フレーム番号 = chunk_start_frame + diff_frame_offset + k。
+    # 出現は k_first の現フレーム、消滅は最後の活性フレームの次 (k_last + 1) とする
+    first_cur_frame = chunk_start_frame + diff_frame_offset
+    appear_frame = first_cur_frame + k_first
+    disappear_frame = first_cur_frame + k_last + 1
     duration_sec = round((disappear_frame - appear_frame) / fps, 3) if fps > 0 else None
 
     if len(active_samples) < 2 or k_last <= k_first:
@@ -477,6 +571,36 @@ def build_auto_mask(width: int, height: int) -> np.ndarray:
     return mask
 
 
+def binarize_mask(mask_img: np.ndarray) -> np.ndarray:
+    """マスク画像を {0, 255} の 3ch 画像へ二値化する。
+
+    JPG 保存などで中間調 (1〜254) が混じったマスクでも、bitwise_or / subtract による
+    除外が「完全に 255 の領域のみ」になるよう、グレースケール化して 127 を閾値に分ける。
+    """
+    if mask_img.ndim == 3:
+        gray = cv2.cvtColor(mask_img, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = mask_img
+    _, binary = cv2.threshold(gray, 127, 255, cv2.THRESH_BINARY)
+    return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+
+
+def unique_output_stem(output_dir: Path, stem: str) -> str:
+    """出力先に同名の JPG / movie-*.mp4 が既にある場合、連番サフィックス (_2, _3, …) を付ける。
+
+    既存ファイルが無ければ stem をそのまま返すため、初回出力の命名は従来と同一。
+    """
+    def _taken(name: str) -> bool:
+        return (output_dir / f"{name}.jpg").exists() or (output_dir / f"movie-{name}.mp4").exists()
+
+    if not _taken(stem):
+        return stem
+    n = 2
+    while _taken(f"{stem}_{n}"):
+        n += 1
+    return f"{stem}_{n}"
+
+
 class DetectMeteor:
     """ATOM Cam MP4 動画ファイルおよび単体 MP4 からの流星検出クラス。"""
 
@@ -536,9 +660,26 @@ class DetectMeteor:
 
         self.WIDTH = int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.HEIGHT = int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if self.WIDTH <= 0 or self.HEIGHT <= 0:
+            # 破損ファイル等でサイズが取得できない場合はマスク生成・書き出しが不可能なため中止
+            self._log(
+                f"エラー: 動画の解像度を取得できませんでした（破損の可能性）: {self.file_path.name}"
+            )
+            self.capture.release()
+            self.capture = None
+            self.is_opened = False
+            self.FPS = FPS_FALLBACK
+            self.total_frames = None
+            self.mask = None
+            self._datetime_mode = "unknown"
+            self.base_datetime = None
+            return
+
         raw_fps = float(self.capture.get(cv2.CAP_PROP_FPS))
-        # 元の ATOM Cam 限定の対処: FPS が 1 未満で取れた場合は 15 にフォールバック
-        self.FPS = 15.0 if raw_fps < 1.0 else raw_fps
+        # FPS は 1〜120 にクランプ（取得不能 = 0 / NaN は元実装どおり 15 fps）
+        self.FPS, fps_warning = normalize_fps(raw_fps)
+        if fps_warning is not None:
+            self._log(f"警告: {fps_warning}: {self.file_path.name}")
 
         raw_frame_count = int(self.capture.get(cv2.CAP_PROP_FRAME_COUNT))
         self.total_frames = raw_frame_count if raw_frame_count > 0 else None
@@ -604,7 +745,7 @@ class DetectMeteor:
                         (self.WIDTH, self.HEIGHT),
                         interpolation=cv2.INTER_NEAREST,
                     )
-                return loaded
+                return binarize_mask(loaded)
             except Exception as exc:
                 self._log(
                     f"警告: マスク画像の読み込みに失敗したため自動マスクへフォールバックします "
@@ -630,7 +771,7 @@ class DetectMeteor:
                 f"{elapsed_sec:02d}"
             )
             obs_time_str = detected_dt.strftime("%Y/%m/%d %H:%M:%S")
-            return detected_dt, obs_time_str, stem
+            return detected_dt, obs_time_str, unique_output_stem(output_dir, stem)
 
         if self._datetime_mode == "single_rollover" and self.base_datetime is not None:
             # 単体 MP4 モード:
@@ -638,7 +779,7 @@ class DetectMeteor:
             detected_dt = self.base_datetime + timedelta(seconds=elapsed_sec)
             stem = detected_dt.strftime("%Y%m%d%H%M%S")
             obs_time_str = detected_dt.strftime("%Y/%m/%d %H:%M:%S")
-            return detected_dt, obs_time_str, stem
+            return detected_dt, obs_time_str, unique_output_stem(output_dir, stem)
 
         # 日時不明モード:
         # 現在時刻は使用せず、出力先フォルダ内の既存ファイルと衝突しない連番を使用する。
@@ -733,6 +874,8 @@ class DetectMeteor:
         read_frames = 0
         chunk_count = 0
         unknown_seq_counter = [0]
+        # 前チャンクの最終フレーム（チャンク境界の遷移を差分に含めるための持ち越し）
+        prev_tail: np.ndarray | cv2.UMat | None = None
 
         self._report_progress(0)
 
@@ -760,9 +903,14 @@ class DetectMeteor:
 
                 self._report_progress(read_frames)
 
-                # 元の実装同様、差分間で比較明合成を取るため最低3フレーム必要
-                if len(img_list) > 2:
-                    diff_list = diff(img_list, self.mask)
+                # 持ち越しフレームがあれば len(img_list) 枚で len(img_list) 本の遷移、
+                # 無ければ len(img_list) - 1 本。遷移が 1 本以上あれば差分検出を行う
+                carried_tail = prev_tail
+                if img_list:
+                    prev_tail = img_list[-1]
+                if img_list:
+                    diff_list = diff(img_list, self.mask, carried_tail)
+                    diff_frame_offset = 0 if carried_tail is not None else 1
                     if diff_list:
                         diff_img = brightest(diff_list)
                         detected = detect(diff_img, self.min_length)
@@ -796,6 +944,7 @@ class DetectMeteor:
                                     fps=self.FPS,
                                     frame_width=self.WIDTH,
                                     frame_height=self.HEIGHT,
+                                    diff_frame_offset=diff_frame_offset,
                                 )
                             except Exception as exc:
                                 self._log(f"警告: 光跡・フレーム計測に失敗しました（検出記録は保持）: {exc}")
@@ -818,6 +967,8 @@ class DetectMeteor:
                                         fps=self.FPS,
                                         direction_known=measurement.direction_known,
                                         duration_sec=measurement.duration_sec,
+                                        frame_width=self.WIDTH,
+                                        frame_height=self.HEIGHT,
                                     )
                                 )
                     else:
@@ -827,6 +978,14 @@ class DetectMeteor:
 
                 if reached_eof:
                     break
+
+            cancelled = self.cancel_event is not None and self.cancel_event.is_set()
+            if not cancelled:
+                truncated_msg = check_truncated_read(
+                    read_frames, self.total_frames, self.FPS
+                )
+                if truncated_msg is not None:
+                    self._log(f"警告: {truncated_msg}: {self.file_path.name}")
         finally:
             self.release()
 
