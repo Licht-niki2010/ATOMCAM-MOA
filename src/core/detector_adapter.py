@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import math
 import threading
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
@@ -47,7 +47,7 @@ from .models import (
     SourceKind,
     VideoTaskItem,
 )
-from .vendor_meteor.atomcam_engine import DetectMeteor, build_auto_mask
+from .vendor_meteor.atomcam_engine import DetectMeteor, build_auto_mask, frame_to_datetime
 
 LogCallback = Callable[[str], None]
 FileProgressCallback = Callable[[int, int, VideoTaskItem], None]
@@ -163,29 +163,26 @@ def _apply_celestial_postprocess(
         )
 
 
-def _apply_precise_timing(rec: DetectionRecord, exposure: int) -> None:
+def _apply_precise_timing(
+    rec: DetectionRecord, base_datetime: datetime | None
+) -> None:
     """v1.2: 出現・消失フレームと FPS から秒以下の精密時刻を算出する。
 
-    detected_at は検出チャンクの終端時刻なので、チャンク開始時刻は
-    detected_at - exposure 秒。出現フレームはファイル先頭からの絶対番号
-    (appear_frame) で、チャンク先頭フレーム (chunk_start_frame) との差を
-    FPS で割るとチャンク開始からの経過秒になる。
+    appear_frame / disappear_frame はファイル先頭からの絶対フレーム番号なので、
+    精密時刻は「ファイル先頭の基準日時 + フレーム番号 / FPS」で直接算出する
+    （検出時刻 detected_at やチャンク長の名目値には依存しない）。
+    基準日時が無い（日時不明モード）場合は算出しない。
     """
     if (
-        rec.appear_frame is None
+        base_datetime is None
+        or rec.appear_frame is None
         or rec.disappear_frame is None
-        or rec.chunk_start_frame is None
         or rec.fps is None
         or rec.fps <= 0
     ):
         return
-    chunk_start_at = rec.detected_at - timedelta(seconds=exposure)
-    rec.appeared_at = chunk_start_at + timedelta(
-        seconds=(rec.appear_frame - rec.chunk_start_frame) / rec.fps
-    )
-    rec.disappeared_at = chunk_start_at + timedelta(
-        seconds=(rec.disappear_frame - rec.chunk_start_frame) / rec.fps
-    )
+    rec.appeared_at = frame_to_datetime(base_datetime, rec.appear_frame, rec.fps)
+    rec.disappeared_at = frame_to_datetime(base_datetime, rec.disappear_frame, rec.fps)
 
 
 def _track_angle_deg(a: DetectionRecord, b: DetectionRecord) -> float:
@@ -569,7 +566,7 @@ def run_detection(
                 continue
 
             for rec in file_records:
-                _apply_precise_timing(rec, config.exposure)  # v1.2
+                _apply_precise_timing(rec, item.base_datetime)  # v1.2
                 if calibration_model is not None:
                     _apply_celestial_postprocess(
                         rec=rec,

@@ -45,6 +45,10 @@
        start_px, end_px, appear_frame, disappear_frame, chunk_start_frame, fps,
        direction_known, duration_sec を推定して DetectionRecord へ記録する。
        計測処理でエラーが起きても検出結果自体は破棄せず返却する。
+   11. [バッチA] diff() が前チャンク最終フレームを持ち越して全隣接遷移を差分に含め、
+       減算方向を出現基準 (現 - 前) に統一した。旧挙動は diff_legacy() に残している
+       （検出件数が変わるため比較検証用）。FPS は 1〜120 にクランプし、精密時刻は
+       基準日時 + フレーム番号 / FPS で算出する。破損・途中 EOF の MP4 は警告ログを出す。
 """
 
 from __future__ import annotations
@@ -103,6 +107,60 @@ def brightest(img_list: list[np.ndarray | cv2.UMat]) -> np.ndarray | cv2.UMat:
     for img in img_list[1:]:
         output = cv2.max(img, output)
     return output
+
+
+FPS_MIN = 1.0
+FPS_MAX = 120.0
+FPS_FALLBACK = 15.0
+# 想定総フレーム数に対し、これを下回る読み込みは「途中で終了」とみなす
+_TRUNCATION_RATIO = 0.95
+
+
+def normalize_fps(raw_fps: float) -> tuple[float, str | None]:
+    """VideoCapture が返した FPS を 1〜120 に収め、(FPS, 警告文 or None) を返す。
+
+    取得不能 (NaN / 0 以下) は ATOM Cam 標準の 15 を使う。それ以外は 1〜120 へクランプする。
+    """
+    try:
+        value = float(raw_fps)
+    except (TypeError, ValueError):
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0.0:
+        return FPS_FALLBACK, f"FPS を取得できなかったため {FPS_FALLBACK:g} fps として扱います (取得値: {raw_fps})"
+    if value < FPS_MIN:
+        return FPS_MIN, f"FPS が範囲外 ({value:g}) のため {FPS_MIN:g} fps に補正しました"
+    if value > FPS_MAX:
+        return FPS_MAX, f"FPS が範囲外 ({value:g}) のため {FPS_MAX:g} fps に補正しました"
+    return value, None
+
+
+def frame_to_offset_sec(frame_no: int, fps: float) -> float:
+    """ファイル先頭からのフレーム番号を経過秒へ変換する（FPS から直接算出）。"""
+    return float(frame_no) / float(fps)
+
+
+def frame_to_datetime(base_datetime: datetime, frame_no: int, fps: float) -> datetime:
+    """基準日時 (ファイル先頭の時刻) + フレーム番号 / FPS の精密時刻を返す。"""
+    return base_datetime + timedelta(seconds=frame_to_offset_sec(frame_no, fps))
+
+
+def check_truncated_read(
+    read_frames: int, total_frames: int | None, fps: float
+) -> str | None:
+    """読み込めたフレーム数が想定より極端に少ない（破損・途中 EOF）場合の警告文を返す。"""
+    if total_frames is None or total_frames <= 0:
+        if read_frames <= 0:
+            return "フレームを 1 枚も読み込めませんでした（ファイル破損の可能性）"
+        return None
+    missing = total_frames - read_frames
+    if read_frames <= 0:
+        return f"フレームを 1 枚も読み込めませんでした（想定 {total_frames} フレーム／ファイル破損の可能性）"
+    if read_frames < total_frames * _TRUNCATION_RATIO and missing > fps:
+        return (
+            f"動画が途中で終了しました（読み込み {read_frames} / 想定 {total_frames} フレーム、"
+            f"約 {missing / fps:.1f} 秒分が未処理）。ファイル破損・転送途中の可能性があります"
+        )
+    return None
 
 
 def diff_legacy(
@@ -572,9 +630,26 @@ class DetectMeteor:
 
         self.WIDTH = int(self.capture.get(cv2.CAP_PROP_FRAME_WIDTH))
         self.HEIGHT = int(self.capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if self.WIDTH <= 0 or self.HEIGHT <= 0:
+            # 破損ファイル等でサイズが取得できない場合はマスク生成・書き出しが不可能なため中止
+            self._log(
+                f"エラー: 動画の解像度を取得できませんでした（破損の可能性）: {self.file_path.name}"
+            )
+            self.capture.release()
+            self.capture = None
+            self.is_opened = False
+            self.FPS = FPS_FALLBACK
+            self.total_frames = None
+            self.mask = None
+            self._datetime_mode = "unknown"
+            self.base_datetime = None
+            return
+
         raw_fps = float(self.capture.get(cv2.CAP_PROP_FPS))
-        # 元の ATOM Cam 限定の対処: FPS が 1 未満で取れた場合は 15 にフォールバック
-        self.FPS = 15.0 if raw_fps < 1.0 else raw_fps
+        # FPS は 1〜120 にクランプ（取得不能 = 0 / NaN は元実装どおり 15 fps）
+        self.FPS, fps_warning = normalize_fps(raw_fps)
+        if fps_warning is not None:
+            self._log(f"警告: {fps_warning}: {self.file_path.name}")
 
         raw_frame_count = int(self.capture.get(cv2.CAP_PROP_FRAME_COUNT))
         self.total_frames = raw_frame_count if raw_frame_count > 0 else None
@@ -871,6 +946,14 @@ class DetectMeteor:
 
                 if reached_eof:
                     break
+
+            cancelled = self.cancel_event is not None and self.cancel_event.is_set()
+            if not cancelled:
+                truncated_msg = check_truncated_read(
+                    read_frames, self.total_frames, self.FPS
+                )
+                if truncated_msg is not None:
+                    self._log(f"警告: {truncated_msg}: {self.file_path.name}")
         finally:
             self.release()
 
